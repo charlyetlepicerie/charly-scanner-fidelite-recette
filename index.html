@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#C94F19">
+  <meta name="referrer" content="no-referrer">
+  <title>Scanner Charly — RECETTE</title>
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      padding: 20px;
+      min-height: 100vh;
+      background: #C94F19;
+      color: #FCE8C8;
+      font-family: Arial, sans-serif;
+      text-align: center;
+    }
+    .container { max-width: 500px; margin: auto; }
+    h1 { font-size: 28px; }
+    .panel, .recette {
+      background: #FCE8C8;
+      color: #382015;
+      padding: 18px;
+      border-radius: 16px;
+      margin-top: 20px;
+    }
+    .recette {
+      background: #FFF8EB;
+      color: #80291E;
+      padding: 12px;
+      font-weight: bold;
+    }
+    button, .caisse {
+      display: block;
+      width: 100%;
+      padding: 17px;
+      margin-top: 12px;
+      border: 0;
+      border-radius: 9px;
+      background: #80291E;
+      color: white;
+      font-size: 17px;
+      font-weight: bold;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    button:disabled { opacity: .5; }
+    video {
+      width: 100%;
+      display: block;
+      border-radius: 12px;
+      background: #382015;
+      margin-top: 15px;
+    }
+    #status {
+      background: #FFF8EB;
+      padding: 14px;
+      border-radius: 9px;
+      color: #80291E;
+      font-weight: bold;
+      overflow-wrap: anywhere;
+    }
+    .signature { margin-top: 35px; font-style: italic; }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <h1>Charly &amp; l'Épicerie</h1>
+    <h2>Scanner de fidélité</h2>
+    <p class="recette">RECETTE — Seuil 150 € — Données de test</p>
+    <section class="panel">
+      <button id="demarrer">Démarrer le scanner</button>
+      <video id="video" autoplay muted playsinline hidden></video>
+      <p id="status" role="status">Appuie sur Démarrer le scanner.</p>
+      <button id="arreter" hidden>Arrêter le scanner</button>
+      <a id="caisse" class="caisse">Ouvrir la caisse sans scanner</a>
+    </section>
+    <p class="signature">Merci pour votre confiance !</p>
+  </main>
+  <canvas id="canvas" hidden></canvas>
+  <script>
+    // Adresse exclusivement réservée à la recette.
+    const CAISSE_URL =
+      "https://script.google.com/macros/s/AKfycbyppmrV9KfgIw64YGuh6FufktFfH7QNpmFPNq8SLJi7HoVwRrbLGzi3daU5GYpWb-T4Dg/exec";
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const status = document.getElementById("status");
+    const demarrer = document.getElementById("demarrer");
+    const arreter = document.getElementById("arreter");
+    const caisse = document.getElementById("caisse");
+    caisse.href = CAISSE_URL;
+
+    let stream = null;
+    let actif = false;
+    let animation = null;
+    let detecteur = null;
+    let dernierScan = 0;
+    let generation = 0;
+
+    function arreterScanner(message) {
+      generation++;
+      actif = false;
+      if (animation !== null) cancelAnimationFrame(animation);
+      animation = null;
+      if (stream) stream.getTracks().forEach(piste => piste.stop());
+      stream = null;
+      video.srcObject = null;
+      video.hidden = true;
+      demarrer.hidden = false;
+      demarrer.disabled = false;
+      arreter.hidden = true;
+      if (message) status.textContent = message;
+    }
+
+    async function demarrerScanner() {
+      arreterScanner();
+      const session = generation;
+      demarrer.disabled = true;
+      arreter.hidden = false;
+      status.textContent = "Ouverture de la caméra...";
+
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("Caméra indisponible dans ce navigateur.");
+        }
+        detecteur = null;
+        if ("BarcodeDetector" in window) {
+          try {
+            detecteur = new BarcodeDetector({ formats: ["qr_code"] });
+          } catch (e) {}
+        }
+        if (!detecteur && typeof jsQR !== "function") {
+          throw new Error("Lecteur QR indisponible. Recharge la page.");
+        }
+
+        const flux = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          }
+        });
+        if (session !== generation) {
+          flux.getTracks().forEach(piste => piste.stop());
+          return;
+        }
+
+        stream = flux;
+        video.srcObject = stream;
+        video.hidden = false;
+        await video.play();
+        if (session !== generation) return;
+
+        actif = true;
+        dernierScan = 0;
+        demarrer.hidden = true;
+        status.textContent =
+          "Caméra active. Présente la carte devant le téléphone.";
+        boucleLecture(session);
+
+      } catch (erreur) {
+        if (session === generation) {
+          arreterScanner("Erreur : " + erreur.name + " — " + erreur.message);
+        }
+      }
+    }
+
+    async function boucleLecture(session) {
+      if (!actif || session !== generation) return;
+      try {
+        if (video.readyState >= 2 && video.videoWidth) {
+          let code = null;
+
+          if (detecteur && performance.now() - dernierScan > 250) {
+            dernierScan = performance.now();
+            try {
+              const codes = await detecteur.detect(video);
+              if (codes.length) code = codes[0].rawValue;
+            } catch (e) {
+              detecteur = null;
+              if (typeof jsQR !== "function") {
+                throw new Error("Lecteur QR indisponible. Recharge la page.");
+              }
+            }
+          }
+          if (!actif || session !== generation) return;
+
+          if (!code && typeof jsQR === "function") {
+            const ratio = Math.min(1, 800 / video.videoWidth);
+            canvas.width = Math.round(video.videoWidth * ratio);
+            canvas.height = Math.round(video.videoHeight * ratio);
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const lecture = jsQR(
+              pixels.data, pixels.width, pixels.height,
+              { inversionAttempts: "dontInvert" }
+            );
+            if (lecture) code = lecture.data;
+          }
+
+          if (code) {
+            afficherResultat(code);
+            return;
+          }
+        }
+        if (actif && session === generation) {
+          animation = requestAnimationFrame(() => boucleLecture(session));
+        }
+      } catch (erreur) {
+        if (session === generation) {
+          arreterScanner("Erreur de lecture : " + erreur.message);
+        }
+      }
+    }
+
+    function afficherResultat(code) {
+      const identifiant = String(code || "").trim();
+      const formatUUID =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+      if (!formatUUID.test(identifiant)) {
+        arreterScanner("Ce QR code ne correspond pas à une carte Charly.");
+        return;
+      }
+
+      arreterScanner("Client identifié. Ouverture de la fiche de recette...");
+      demarrer.disabled = true;
+      window.location.assign(
+        CAISSE_URL + "?client=" + encodeURIComponent(identifiant)
+      );
+    }
+
+    demarrer.addEventListener("click", demarrerScanner);
+    arreter.addEventListener("click", () => arreterScanner("Scanner arrêté."));
+    caisse.addEventListener("click", () => arreterScanner());
+    window.addEventListener("pagehide", () => arreterScanner());
+  </script>
+</body>
+</html>
